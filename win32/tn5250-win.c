@@ -77,14 +77,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmdline, int show) {
         parse_cmdline(cmdline, argv);
     }
 
-    winsock_ver = MAKEWORD(1, 1);
+    winsock_ver = MAKEWORD(2, 2);
     if (WSAStartup(winsock_ver, &wsadata)) {
         MessageBox(NULL, "Unable to initialize WinSock", "TN5250",
                    MB_OK | MB_ICONEXCLAMATION);
         return 1;
     }
-    if (LOBYTE(wsadata.wVersion) != 1 || HIBYTE(wsadata.wVersion) != 1) {
-        MessageBox(NULL, "WinSock version is incompatible with 1.1", "TN5250",
+    if (LOBYTE(wsadata.wVersion) < 2) {
+        MessageBox(NULL, "WinSock version is incompatible with 2.2", "TN5250",
                    MB_OK | MB_ICONEXCLAMATION);
         WSACleanup();
         return 1;
@@ -133,7 +133,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmdline, int show) {
     /* create connection to host */
     stream = tn5250_stream_open(tn5250_config_get(config, "host"), config);
     if (stream == NULL) {
-        msgboxf("Unable to open communications stream!");
+        const char* why = tn5250_strerror();
+        if (why != NULL && why[0] != '\0') {
+            msgboxf("Unable to open communications stream:\n%s", why);
+        }
+        else {
+            msgboxf("Unable to open communications stream!");
+        }
         clean_up_and_exit(errno);
     }
 
@@ -256,18 +262,14 @@ static void usage(void) {
         "\tenv.DEVNAME=NAME 	Use NAME as AS/400 device name(default: none)\n"
         "\tenv.TERM=TYPE 		Emulate IBM terminal type\n"
         "\ttrace=FILE 		Log debugging info to FILE\n"
-        "\t+/-ssl_verify_server	 	Verify/don't verify the server's SSL "
+        "\t+/-ssl_verify_server	 	Verify/don't verify the server's TLS "
         "certificate\n"
-        "\tssl_ca_file=FILE 		Use certificate authority (CA) certs "
-        "from FILE\n"
-        "\tssl_cert_file=FILE 		File containing SSL certificate in PEM "
-        "format to\n"
-        "\t		 	   use if the AS/400 requires client "
-        "authentication\n"
-        "\tssl_pem_pass=PHRASE 	Passphrase to use when decrypting a PEM "
-        "private\n"
-        "\t			   key.  Used in conjunction with "
-        "ssl_cert_file\n",
+        "\tssl_ca_file=FILE 		PEM file of CA certificates to trust\n"
+        "\tssl_cert_file=FILE 		Client certificate if the host requires\n"
+        "\t		 	   authentication. Unencrypted PEM, or "
+        "PFX/P12\n"
+        "\tssl_pem_pass=PHRASE 	Password for a PFX/P12 client "
+        "certificate\n",
         "TN5250", MB_OK | MB_ICONERROR);
     exit(255);
 }

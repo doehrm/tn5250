@@ -41,7 +41,7 @@ extern "C" {
 struct _Tn5250PrintSession {
     Tn5250Stream /*@null@*/ /*@owned@*/* stream;
     Tn5250Record /*@owned@*/* rec;
-    int conn_fd;
+    SOCKET_TYPE conn_fd;
     FILE /*@null@*/* printfile;
     Tn5250CharMap* map;
     char /*@null@*/* output_cmd;

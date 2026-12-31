@@ -4,7 +4,9 @@ project(tn5250 LANGUAGES C VERSION 0.19.0)
 include(CheckIncludeFile)
 include(GNUInstallDirs)
 
-find_package(OpenSSL)
+if (NOT WIN32)
+    find_package(OpenSSL)
+endif()
 
 if (NOT WIN32)
     # For now, assume Windows users don't want curses build

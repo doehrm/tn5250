@@ -1942,6 +1942,11 @@ LRESULT CALLBACK win32_terminal_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
                     "that was included with this software.\n"
 #endif
 
+#ifdef _WIN32
+                    "\n"
+                    "TLS is provided by Windows Schannel.\n"
+#endif
+
 #ifdef HAVE_LIBSSL
 #ifdef BINARY_RELEASE
                     "\n"

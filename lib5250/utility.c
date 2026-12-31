@@ -176,6 +176,11 @@ const char* tn5250_strerror(void) {
     else if (tn5250_error.type == TN5250_ERROR_SSL) {
         return ERR_error_string(tn5250_error.code, NULL);
     }
+#elif defined(_WIN32)
+    else if (tn5250_error.type == TN5250_ERROR_SSL) {
+        const char* msg = tn5250_schannel_last_error();
+        return (msg != NULL && msg[0] != '\0') ? msg : "TLS error";
+    }
 #endif
     else if (tn5250_error.type == TN5250_ERROR_INTERNAL) {
         switch (tn5250_error.code) {

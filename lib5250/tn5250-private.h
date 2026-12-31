@@ -30,6 +30,9 @@
 #include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+/* Winsock SOCKET does not fit in the int used by the Unix build. */
+#undef SOCKET_TYPE
+#define SOCKET_TYPE SOCKET
 #endif
 
 #include <stdarg.h>

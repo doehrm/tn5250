@@ -46,6 +46,7 @@ static int telnet_stream_connect(Tn5250Stream* This, const char* to);
 static int telnet_stream_accept(Tn5250Stream* This, SOCKET_TYPE masterSock);
 static void telnet_stream_destroy(Tn5250Stream* This);
 static void telnet_stream_disconnect(Tn5250Stream* This);
+static int stream_send_bytes(Tn5250Stream* This, const char* buf, int len);
 static int telnet_stream_handle_receive(Tn5250Stream* This);
 static void telnet_stream_send_packet(Tn5250Stream* This, int length,
                                       StreamHeader header, unsigned char* data);
@@ -305,27 +306,30 @@ int tn5250_telnet_stream_init(Tn5250Stream* This) {
     return 0; /* Ok */
 }
 
-/****i* lib5250/telnet_stream_connect
- * NAME
- *    telnet_stream_connect
- * SYNOPSIS
- *    ret = telnet_stream_connect (This, to);
- * INPUTS
- *    Tn5250Stream *       This       -
- *    const char *         to         -
- * DESCRIPTION
- *    Connects to server.  The `to' parameter is in the form
- *    host[:port].
- *****/
-static int telnet_stream_connect(Tn5250Stream* This, const char* to) {
-    int ioctlarg = 1;
-    // Should hold a hostname + :port/service name
-    char address[512], *host, *port;
-    int r;
+static int stream_send_bytes(Tn5250Stream* This, const char* buf, int len) {
+#ifdef _WIN32
+    if (This->secure != NULL) {
+        return tn5250_schannel_send(This, buf, len);
+    }
+#endif
+    return send(This->sockfd, buf, len, 0);
+}
 
-    /* Figure out the internet address. */
-    strncpy(address, to, sizeof(address));
-    // If this is an IPv6 address, the port separate is after the brackets
+int tn5250_stream_connect_tcp(Tn5250Stream* This, const char* to,
+                              const char* service_name,
+                              const char* numeric_port, char* host_out,
+                              int host_out_len) {
+    char address[512];
+    char *host, *port;
+    int r;
+    struct addrinfo* result = NULL;
+    struct addrinfo hints = { .ai_family = AF_UNSPEC,
+                              .ai_socktype = SOCK_STREAM };
+    int connected = 0;
+
+    strncpy(address, to, sizeof(address) - 1);
+    address[sizeof(address) - 1] = '\0';
+
     if ((host = strchr(address, '['))) {
         host++;
         char* host_end = strrchr(address, ']');
@@ -340,7 +344,6 @@ static int telnet_stream_connect(Tn5250Stream* This, const char* to) {
         *host_end = '\0';
     }
     else if ((port = strchr(address, ':'))) {
-        // IPv4 or hostname, only colon is for port
         *port++ = '\0';
     }
 
@@ -348,22 +351,24 @@ static int telnet_stream_connect(Tn5250Stream* This, const char* to) {
         host = address;
     }
     if (port == NULL) {
-        port = "telnet";
+        port = (char*)service_name;
     }
 
-    struct addrinfo* result;
-    struct addrinfo hints = { .ai_family = AF_UNSPEC,
-                              .ai_socktype = SOCK_STREAM };
+    if (host_out != NULL && host_out_len > 0) {
+        size_t n = strlen(host);
+        if (n >= (size_t)host_out_len) {
+            n = (size_t)host_out_len - 1;
+        }
+        memcpy(host_out, host, n);
+        host_out[n] = '\0';
+    }
 
     r = getaddrinfo(host, port, &hints, &result);
-    if (r == EAI_NONAME && strcmp(port, "telnet") == 0) {
+    if (r == EAI_NONAME && strcmp(port, service_name) == 0) {
         hints.ai_flags |= AI_NUMERICSERV;
-        freeaddrinfo(result);
-        r = getaddrinfo(host, "23", &hints, &result);
+        r = getaddrinfo(host, numeric_port, &hints, &result);
     }
-
     if (r != 0) {
-        freeaddrinfo(result);
         _tn5250_set_error(TN5250_ERROR_GAI, r);
         return r;
     }
@@ -373,21 +378,48 @@ static int telnet_stream_connect(Tn5250Stream* This, const char* to) {
             socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
         if (WAS_INVAL_SOCK(This->sockfd)) {
             _tn5250_set_error(TN5250_ERROR_ERRNO, LAST_ERROR);
-            TN5250_LOG(("sslstream: socket() failed, errno=%d\n", errno));
             freeaddrinfo(result);
             return -1;
         }
 
-        r = connect(This->sockfd, addr->ai_addr, addr->ai_addrlen);
+        r = connect(This->sockfd, addr->ai_addr, (int)addr->ai_addrlen);
         if (r == 0) {
+            connected = 1;
             break;
         }
+        TN_CLOSE(This->sockfd);
+        This->sockfd = (SOCKET_TYPE)-1;
     }
 
     freeaddrinfo(result);
-    if (WAS_ERROR_RET(r)) {
+    if (!connected) {
         _tn5250_set_error(TN5250_ERROR_ERRNO, LAST_ERROR);
-        return LAST_ERROR;
+        return -1;
+    }
+    return 0;
+}
+
+/****i* lib5250/telnet_stream_connect
+ * NAME
+ *    telnet_stream_connect
+ * SYNOPSIS
+ *    ret = telnet_stream_connect (This, to);
+ * INPUTS
+ *    Tn5250Stream *       This       -
+ *    const char *         to         -
+ * DESCRIPTION
+ *    Connects to server.  The `to' parameter is in the form
+ *    host[:port].
+ *****/
+static int telnet_stream_connect(Tn5250Stream* This, const char* to) {
+    int r;
+#ifdef FIONBIO
+    int ioctlarg = 1;
+#endif
+
+    r = tn5250_stream_connect_tcp(This, to, "telnet", "23", NULL, 0);
+    if (r != 0) {
+        return r;
     }
     /* Set socket to non-blocking mode. */
 #ifdef FIONBIO
@@ -411,7 +443,15 @@ static int telnet_stream_connect(Tn5250Stream* This, const char* to) {
  *****/
 static void telnet_stream_disconnect(Tn5250Stream* This) {
     printf("Closing...\n");
-    TN_CLOSE(This->sockfd);
+#ifdef _WIN32
+    if (This->secure != NULL) {
+        tn5250_schannel_shutdown(This);
+    }
+#endif
+    if (!WAS_INVAL_SOCK(This->sockfd)) {
+        TN_CLOSE(This->sockfd);
+        This->sockfd = (SOCKET_TYPE)-1;
+    }
 }
 
 /****i* lib5250/telnet_stream_destroy
@@ -424,7 +464,14 @@ static void telnet_stream_disconnect(Tn5250Stream* This) {
  * DESCRIPTION
  *    DOCUMENT ME!!!
  *****/
-static void telnet_stream_destroy(Tn5250Stream* This) { /* noop */
+static void telnet_stream_destroy(Tn5250Stream* This) {
+#ifdef _WIN32
+    if (This->secure != NULL) {
+        tn5250_schannel_free(This);
+    }
+#else
+    (void)This;
+#endif
 }
 
 /****i* lib5250/telnet_stream_get_next
@@ -446,6 +493,22 @@ static int telnet_stream_get_next(Tn5250Stream* This, unsigned char* buf,
     int rc;
     fd_set fdr;
     struct timeval tv;
+
+#ifdef _WIN32
+    if (This->secure != NULL) {
+        if (!tn5250_schannel_pending(This)) {
+            FD_ZERO(&fdr);
+            FD_SET(This->sockfd, &fdr);
+            tv.tv_sec = This->msec_wait / 1000;
+            tv.tv_usec = (This->msec_wait % 1000) * 1000;
+            select(0, &fdr, NULL, NULL, &tv);
+            if (!FD_ISSET(This->sockfd, &fdr)) {
+                return -1;
+            }
+        }
+        return tn5250_schannel_recv(This, (char*)buf, size);
+    }
+#endif
 
     FD_ZERO(&fdr);
     FD_SET(This->sockfd, &fdr);
@@ -548,7 +611,7 @@ static void telnet_stream_do_verb(Tn5250Stream* This, unsigned char verb,
      * Actually, I don't even remember what that comment means -JMF */
 
     IACVERB_LOG("GotVerb(3)", verb, what);
-    ret = send(This->sockfd, (char*)reply, 3, 0);
+    ret = stream_send_bytes(This, (char*)reply, 3);
     if (WAS_ERROR_RET(ret)) {
         printf("Error writing to socket: %s\n", strerror(LAST_ERROR));
         exit(5);
@@ -619,8 +682,8 @@ static void telnet_stream_sb(Tn5250Stream* This, unsigned char* sb_buf,
         tn5250_buffer_append_byte(&out_buf, IAC);
         tn5250_buffer_append_byte(&out_buf, SE);
 
-        ret = send(This->sockfd, (char*)tn5250_buffer_data(&out_buf),
-                   tn5250_buffer_length(&out_buf), 0);
+        ret = stream_send_bytes(This, (char*)tn5250_buffer_data(&out_buf),
+                                tn5250_buffer_length(&out_buf));
         if (WAS_ERROR_RET(ret)) {
             printf("Error writing to socket: %s\n", strerror(LAST_ERROR));
             exit(5);
@@ -652,8 +715,8 @@ static void telnet_stream_sb(Tn5250Stream* This, unsigned char* sb_buf,
         tn5250_buffer_append_byte(&out_buf, IAC);
         tn5250_buffer_append_byte(&out_buf, SE);
 
-        ret = send(This->sockfd, (char*)tn5250_buffer_data(&out_buf),
-                   tn5250_buffer_length(&out_buf), 0);
+        ret = stream_send_bytes(This, (char*)tn5250_buffer_data(&out_buf),
+                                tn5250_buffer_length(&out_buf));
         if (WAS_ERROR_RET(ret)) {
             printf("Error writing to socket: %s\n", strerror(LAST_ERROR));
             exit(5);
@@ -825,7 +888,7 @@ static void telnet_stream_write(Tn5250Stream* This, unsigned char* data,
             }
         }
         if (FD_ISSET(This->sockfd, &fdw)) {
-            r = send(This->sockfd, (char*)data, size, 0);
+            r = stream_send_bytes(This, (char*)data, size);
             if (WAS_ERROR_RET(r)) {
                 last_error = LAST_ERROR;
                 if (last_error != ERR_AGAIN) {

@@ -23,7 +23,7 @@
 
 /* External declarations of initializers for each type of stream. */
 extern int tn5250_telnet_stream_init(Tn5250Stream* This);
-#ifdef HAVE_LIBSSL
+#if defined(HAVE_LIBSSL) || defined(_WIN32)
 extern int tn5250_ssl_stream_init(Tn5250Stream* This);
 #endif
 #ifndef NDEBUG
@@ -43,7 +43,7 @@ static const Tn5250StreamType stream_types[] = {
     // clang-format off
     { "telnet:",     tn5250_telnet_stream_init },
     { "tn5250:",     tn5250_telnet_stream_init },
-#ifdef HAVE_LIBSSL
+#if defined(HAVE_LIBSSL) || defined(_WIN32)
     { "ssl:",        tn5250_ssl_stream_init    },
     { "telnet-ssl:", tn5250_ssl_stream_init    },
     { "telnets:",    tn5250_ssl_stream_init    },
@@ -70,6 +70,9 @@ static void streamInit(Tn5250Stream* This, long timeout) {
     This->msec_wait = timeout;
     This->rcvbufpos = 0;
     This->rcvbuflen = -1;
+#ifdef _WIN32
+    This->secure = NULL;
+#endif
     tn5250_buffer_init(&(This->sb_buf));
 }
 
@@ -306,6 +309,6 @@ void tn5250_stream_unsetenv(Tn5250Stream* This, const char* name) {
     free(name_buf);
 }
 
-int tn5250_stream_socket_handle(Tn5250Stream* This) {
-    return (int)This->sockfd;
+Tn5250Socket tn5250_stream_socket_handle(Tn5250Stream* This) {
+    return This->sockfd;
 }

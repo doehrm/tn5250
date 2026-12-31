@@ -148,13 +148,13 @@ int WINAPI WinMain(HINSTANCE i, HINSTANCE p, PSTR cmd, int show) {
     /* Start up Windows Sockets, and make sure we've got a compatable
        winsock layer */
 
-    winsock_ver = MAKEWORD(1, 1);
+    winsock_ver = MAKEWORD(2, 2);
     if (WSAStartup(winsock_ver, &wsadata)) {
         msgboxf("Unable to initialize WinSock");
         exit(1);
     }
-    if (LOBYTE(wsadata.wVersion) != 1 || HIBYTE(wsadata.wVersion) != 1) {
-        msgboxf("WinSock version is not 1.1 compatable!");
+    if (LOBYTE(wsadata.wVersion) < 2) {
+        msgboxf("WinSock version is not 2.2 compatible!");
         WSACleanup();
         exit(1);
     }
@@ -222,7 +222,14 @@ int WINAPI WinMain(HINSTANCE i, HINSTANCE p, PSTR cmd, int show) {
 
     stream = tn5250_stream_open(tn5250_config_get(config, "host"), config);
     if (stream == NULL) {
-        msgboxf("Couldn't connect to %s", tn5250_config_get(config, "host"));
+        const char* why = tn5250_strerror();
+        if (why != NULL && why[0] != '\0') {
+            msgboxf("Couldn't connect to %s:\n%s",
+                    tn5250_config_get(config, "host"), why);
+        }
+        else {
+            msgboxf("Couldn't connect to %s", tn5250_config_get(config, "host"));
+        }
         Shell_NotifyIcon(NIM_DELETE, &nid);
         exit(1);
     }

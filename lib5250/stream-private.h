@@ -25,6 +25,10 @@
 #include <openssl/ssl.h>
 #endif
 
+#ifdef _WIN32
+struct _Tn5250Schannel;
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -56,6 +60,10 @@ struct _Tn5250Stream {
     int rcvbufpos;
     int rcvbuflen;
 
+#ifdef _WIN32
+    struct _Tn5250Schannel* secure;
+#endif
+
 #ifdef HAVE_LIBSSL
     SSL* ssl_handle;
     SSL_CTX* ssl_context;
@@ -66,6 +74,21 @@ struct _Tn5250Stream {
     FILE* debugfile;
 #endif
 };
+
+int tn5250_stream_connect_tcp(Tn5250Stream* This, const char* to,
+                              const char* service_name,
+                              const char* numeric_port, char* host_out,
+                              int host_out_len);
+
+#ifdef _WIN32
+int tn5250_schannel_handshake(Tn5250Stream* This, const char* host);
+void tn5250_schannel_shutdown(Tn5250Stream* This);
+void tn5250_schannel_free(Tn5250Stream* This);
+int tn5250_schannel_pending(Tn5250Stream* This);
+int tn5250_schannel_send(Tn5250Stream* This, const char* buf, int len);
+int tn5250_schannel_recv(Tn5250Stream* This, char* buf, int len);
+const char* tn5250_schannel_last_error(void);
+#endif
 
 #ifdef __cplusplus
 }

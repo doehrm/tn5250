@@ -24,6 +24,9 @@
 
 #if _WIN32
 #include <winsock2.h> /* Need for SOCKET type.  GJS 3/3/2000 */
+typedef SOCKET Tn5250Socket;
+#else
+typedef int Tn5250Socket;
 #endif
 
 #ifdef HAVE_LIBSSL
@@ -86,7 +89,7 @@ extern /*@observer@*/ /*@null@*/ const char*
 tn5250_stream_getenv(Tn5250Stream* This, const char* name);
 
 #define tn5250_stream_record_count(This) ((This)->record_count)
-extern int tn5250_stream_socket_handle(Tn5250Stream* This);
+extern Tn5250Socket tn5250_stream_socket_handle(Tn5250Stream* This);
 
 #ifdef __cplusplus
 }
