@@ -326,6 +326,7 @@ int tn5250_stream_connect_tcp(Tn5250Stream* This, const char* to,
     struct addrinfo hints = { .ai_family = AF_UNSPEC,
                               .ai_socktype = SOCK_STREAM };
     int connected = 0;
+    int saved_error = 0;
 
     strncpy(address, to, sizeof(address) - 1);
     address[sizeof(address) - 1] = '\0';
@@ -387,13 +388,15 @@ int tn5250_stream_connect_tcp(Tn5250Stream* This, const char* to,
             connected = 1;
             break;
         }
+        /* closesocket clears the Winsock error, so keep it first. */
+        saved_error = LAST_ERROR;
         TN_CLOSE(This->sockfd);
         This->sockfd = (SOCKET_TYPE)-1;
     }
 
     freeaddrinfo(result);
     if (!connected) {
-        _tn5250_set_error(TN5250_ERROR_ERRNO, LAST_ERROR);
+        _tn5250_set_error(TN5250_ERROR_ERRNO, saved_error);
         return -1;
     }
     return 0;

@@ -259,6 +259,8 @@ static void usage(void) {
         "\t			by right-clicking\n"
         "\tfont_80=NAME  		Name of font to use in 80 col mode\n"
         "\tfont_132=NAME 		Name of font to use in 132 col mode\n"
+        "\t+/-resize_fonts		Scale the font to the window "
+        "(default: on)\n"
         "\tenv.DEVNAME=NAME 	Use NAME as AS/400 device name(default: none)\n"
         "\tenv.TERM=TYPE 		Emulate IBM terminal type\n"
         "\ttrace=FILE 		Log debugging info to FILE\n"

@@ -167,7 +167,24 @@ void tn5250_clear_error(void) { _tn5250_set_error(0, 0); }
 
 const char* tn5250_strerror(void) {
     if (tn5250_error.type == TN5250_ERROR_ERRNO) {
-        return strerror(tn5250_error.code);
+#ifdef _WIN32
+        static char buf[256];
+        DWORD n;
+        if (tn5250_error.code == 0) {
+            return "Unknown error";
+        }
+        n = FormatMessageA(
+            FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL,
+            (DWORD)tn5250_error.code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+            buf, sizeof(buf), NULL);
+        while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n')) {
+            buf[--n] = '\0';
+        }
+        if (n > 0) {
+            return buf;
+        }
+#endif
+        return strerror((int)tn5250_error.code);
     }
     else if (tn5250_error.type == TN5250_ERROR_GAI) {
         return gai_strerror(tn5250_error.code);

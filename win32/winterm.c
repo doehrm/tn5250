@@ -425,7 +425,7 @@ Tn5250Terminal* tn5250_win32_terminal_new(HINSTANCE hInst, HINSTANCE hPrev,
     r->data->dont_auto_size = 0;
     r->data->unix_like_copy = 0;
     r->data->click_moves_caret = 0;
-    r->data->resize_fonts = 0;
+    r->data->resize_fonts = 1;
     r->data->local_print = 0;
     r->data->always_ask = 0;
     r->data->caret_style = CARETSTYLE_NOBLINK;
@@ -967,7 +967,9 @@ void win32_calc_default_font_size(HWND hwnd, int cols, int rows, int* w,
     RECT cr;
     int cli_height, cli_width;
 
-    if (!GetClientRect(hwnd, &cr)) {
+    if (!GetClientRect(hwnd, &cr) || cols < 1 || rows < 1) {
+        *w = 0;
+        *h = 0;
         return;
     }
 
@@ -1016,6 +1018,20 @@ static void win32_terminal_font(Tn5250Terminal* This, const char* fontname,
     TEXTMETRIC tm;
     HFONT oldfont;
 
+    /* After the first layout, the window size wins. The font fills it. */
+    if (This->data->resize_fonts && This->data->font != NULL && cols > 0 &&
+        rows > 0) {
+        int cell_w = 0;
+        int cell_h = 0;
+        win32_calc_default_font_size(This->data->hwndMain, cols, rows, &cell_w,
+                                     &cell_h);
+        if (cell_w > 0 && cell_h > 0) {
+            fontwidth = cell_w;
+            fontheight = cell_h;
+            This->data->dont_auto_size = 1;
+        }
+    }
+
     /* create a font using the size from our config data */
 
     hdc = GetDC(This->data->hwndMain);
@@ -1045,8 +1061,15 @@ static void win32_terminal_font(Tn5250Terminal* This, const char* fontname,
 
     GetTextMetrics(hdc, &tm);
     ReleaseDC(This->data->hwndMain, hdc);
-    This->data->font_height = tm.tmHeight + tm.tmExternalLeading;
-    This->data->font_width = tm.tmAveCharWidth;
+    if (This->data->resize_fonts && This->data->dont_auto_size) {
+        /* Place glyphs on the window's cell grid, not the font's metrics. */
+        This->data->font_height = fontheight;
+        This->data->font_width = fontwidth;
+    }
+    else {
+        This->data->font_height = tm.tmHeight + tm.tmExternalLeading;
+        This->data->font_width = tm.tmAveCharWidth;
+    }
 
     TN5250_LOG(("WIN32: Using font size:  Loaded with height=%d, width=%d, got "
                 "height=%d, width=%d\n",
@@ -1274,14 +1297,12 @@ static void win32_do_terminal_update(HDC hdc, Tn5250Terminal* This,
         This->data->last_height != tn5250_display_height(display) ||
         This->data->last_width != tn5250_display_width(display)) {
         if (tn5250_display_width(display) < 100) {
-            This->data->dont_auto_size = 0;
             win32_terminal_font(This, This->data->font_80,
                                 tn5250_display_width(display),
                                 tn5250_display_height(display) + 1,
                                 This->data->font_80_w, This->data->font_80_h);
         }
         else {
-            This->data->dont_auto_size = 0;
             win32_terminal_font(This, This->data->font_132,
                                 tn5250_display_width(display),
                                 tn5250_display_height(display) + 1,

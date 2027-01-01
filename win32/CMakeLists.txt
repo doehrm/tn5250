@@ -12,3 +12,7 @@ target_link_libraries(lp5250d 5250)
 
 add_executable(dftmap WIN32 dftmap.c)
 target_link_libraries(dftmap 5250)
+
+# Console 5250 client. No WIN32 subsystem, so it attaches to the current terminal.
+add_executable(telnet5250 telnet5250.c conterm.c)
+target_link_libraries(telnet5250 5250 user32 gdi32)

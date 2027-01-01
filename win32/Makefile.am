@@ -7,4 +7,6 @@ EXTRA_DIST =	afterinstall.txt\
 		tn5250-win.c\
 		tn5250-res.rc\
 		winterm.c\
+		telnet5250.c\
+		conterm.c\
 		CMakeLists.txt
