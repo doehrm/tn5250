@@ -9,4 +9,6 @@ EXTRA_DIST =	afterinstall.txt\
 		winterm.c\
 		telnet5250.c\
 		conterm.c\
+		owconfig.h\
+		watcom.mk\
 		CMakeLists.txt

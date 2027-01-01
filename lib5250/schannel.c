@@ -439,6 +439,8 @@ static int load_pfx_client(Tn5250Schannel* s, const unsigned char* bytes,
 
     while ((cert = CertEnumCertificatesInStore(s->client_store, cert)) !=
            NULL) {
+        /* Open Watcom's prototype is missing the pointer on argument 4.
+         * crypt32 still expects HCRYPTPROV_OR_NCRYPT_KEY_HANDLE *. */
         if (CryptAcquireCertificatePrivateKey(
                 cert,
                 CRYPT_ACQUIRE_CACHE_FLAG | CRYPT_ACQUIRE_SILENT_FLAG |
@@ -999,10 +1001,18 @@ int tn5250_schannel_handshake(Tn5250Stream* This, const char* host) {
 
     if (QueryContextAttributesA(&s->ctxt, SECPKG_ATTR_CONNECTION_INFO, &info) ==
         SEC_E_OK) {
+        /* Open Watcom's schannel.h names this field dwProtocols. */
+#ifdef __WATCOMC__
+        TN5250_LOG(("Connected with Schannel, protocol 0x%x, cipher 0x%x, "
+                    "%lu-bit key\n",
+                    info.dwProtocols, info.aiCipher,
+                    (unsigned long)info.dwCipherStrength));
+#else
         TN5250_LOG(("Connected with Schannel, protocol 0x%x, cipher 0x%x, "
                     "%lu-bit key\n",
                     info.dwProtocol, info.aiCipher,
                     (unsigned long)info.dwCipherStrength));
+#endif
     }
 
     if (verify_server_cert(s, This, host) != 0) {

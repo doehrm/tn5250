@@ -68,7 +68,7 @@ int tn5250_windows_printer_scs2ascii(Tn5250Printer* This, unsigned char ch);
 int tn5250_windows_printer_writechar(Tn5250Printer* This, unsigned char ch);
 int tn5250_windows_printer_finishdoc(Tn5250Printer* h);
 int tn5250_windows_printer_status(int type, const char* fmt, ...);
-int GetDefaultPrinter(char* dftprt, int size);
+int tn5250_windows_default_printer(char* dftprt, int size);
 Tn5250PrintSession* tn5250_windows_print_session_new(void);
 void tn5250_windows_print_session_destroy(Tn5250PrintSession* This);
 void tn5250_windows_print_session_set_fd(Tn5250PrintSession* This,
@@ -339,7 +339,7 @@ int tn5250_windows_printer_status(int type, const char* fmt, ...) {
  *  This returns the windows "default printer".
  *
  */
-int GetDefaultPrinter(char* dftprt, int size) {
+int tn5250_windows_default_printer(char* dftprt, int size) {
 
     PRINTDLG pd;
     HDC dc;
@@ -426,7 +426,7 @@ Tn5250Printer* tn5250_windows_printer_startdoc(void) {
         free(temp);
     }
     else {
-        if (GetDefaultPrinter(devname, MAXDEVNAME) < 0) {
+        if (tn5250_windows_default_printer(devname, MAXDEVNAME) < 0) {
             msgboxf("ERROR: Unable to retrieve your default printer.");
             free(devname);
             return NULL;

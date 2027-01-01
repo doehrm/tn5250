@@ -28,6 +28,11 @@
 #include <tlhelp32.h>
 #include <wingdi.h>
 
+/* Open Watcom's wincon.h does not declare this console mode. */
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+
 #define CON_UNDERLINE  0x01
 #define CON_BLINK      0x02
 #define CON_NONDISPLAY 0x04

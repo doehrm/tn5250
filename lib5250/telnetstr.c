@@ -417,7 +417,12 @@ int tn5250_stream_connect_tcp(Tn5250Stream* This, const char* to,
 static int telnet_stream_connect(Tn5250Stream* This, const char* to) {
     int r;
 #ifdef FIONBIO
+#ifdef _WIN32
+    /* ioctlsocket's argument is an unsigned long. */
+    unsigned long ioctlarg = 1;
+#else
     int ioctlarg = 1;
+#endif
 #endif
 
     r = tn5250_stream_connect_tcp(This, to, "telnet", "23", NULL, 0);

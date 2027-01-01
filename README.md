@@ -83,6 +83,18 @@ Start-Process -FilePath $cmake -Wait -NoNewWindow -ArgumentList "-S . -B .\build
 Start-Process -FilePath $cmake -Wait -NoNewWindow -ArgumentList "--build build"
 ```
 
+Open Watcom C/C++ 2.0, installed at `C:\Watcom`, builds the same Windows
+programs as 32-bit executables. This compiler has no 64-bit Windows
+target. From the repository root:
+
+```bat
+C:\Watcom\owsetenv.bat
+wmake -f win32\watcom.mk
+```
+
+The programs are placed in `build\watcom\`: `tn5250.exe` (GDI window),
+`telnet5250.exe` (console), `lp5250d.exe`, and `dftmap.exe`.
+
 Other Information
 -----------------
 

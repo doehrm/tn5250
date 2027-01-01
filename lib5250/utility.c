@@ -165,6 +165,28 @@ int tn5250_has_error(void) { return tn5250_error.type != TN5250_ERROR_UNKNOWN; }
 
 void tn5250_clear_error(void) { _tn5250_set_error(0, 0); }
 
+#if defined(__WATCOMC__)
+/* The Open Watcom ws2_32 import library does not export gai_strerror. */
+static const char* ow_gai_strerror(int code) {
+    typedef const char*(WSAAPI* gai_fn)(int);
+    static gai_fn fn;
+    static int looked = 0;
+    HMODULE dll;
+
+    if (!looked) {
+        looked = 1;
+        dll = GetModuleHandleA("ws2_32.dll");
+        if (dll != NULL) {
+            fn = (gai_fn)GetProcAddress(dll, "gai_strerrorA");
+        }
+    }
+    if (fn != NULL) {
+        return fn(code);
+    }
+    return "Name resolution failed";
+}
+#endif
+
 const char* tn5250_strerror(void) {
     if (tn5250_error.type == TN5250_ERROR_ERRNO) {
 #ifdef _WIN32
@@ -187,7 +209,11 @@ const char* tn5250_strerror(void) {
         return strerror((int)tn5250_error.code);
     }
     else if (tn5250_error.type == TN5250_ERROR_GAI) {
+#if defined(__WATCOMC__)
+        return ow_gai_strerror((int)tn5250_error.code);
+#else
         return gai_strerror(tn5250_error.code);
+#endif
     }
 #ifdef HAVE_LIBSSL
     else if (tn5250_error.type == TN5250_ERROR_SSL) {
