@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (C) 2026
  *
  * This file is part of TN5250.
@@ -86,15 +86,33 @@ struct _Tn5250TerminalPrivate {
     int grid_rows;
     int fitting;
 
-    /* Windows Terminal ignores SetCurrentConsoleFontEx, so the 5250 grid is
-     * painted as a sixel sized to the viewport. The terminal scales it. */
-    int sixel;
+    /* Windows Terminal ignores SetCurrentConsoleFontEx. A sixel of the whole
+     * grid was the old way to scale the glyphs, and rebuilding that image on
+     * every update is what made this client slow. vt paints changed cells as
+     * truecolor text instead, with the same palette. */
+    int vt;
+    int wt;
+    int alt;
+    UINT out_cp;
     DWORD out_mode;
     int have_out_mode;
-    int view_cols;
-    int view_rows;
-    int sixel_view_cols;
-    int sixel_view_rows;
+    CHAR_INFO* prev;
+    int prev_count;
+    int prev_cols;
+    int prev_rows;
+    int vt_force;
+    int vt_cursor_x;
+    int vt_cursor_y;
+    int resize_pending;
+    int painted_w;
+    int painted_h;
+
+    int sel_on;
+    int sel_drag;
+    int sel_x0;
+    int sel_y0;
+    int sel_x1;
+    int sel_y1;
 };
 
 static struct _Tn5250TerminalPrivate* g_con = NULL;
@@ -148,23 +166,22 @@ static const WORD con_fg[8] = {
     0
 };
 
-/* Same order as con_fg. Windows Terminal draws a sixel at 10x20 pixels per
- * cell and scales that image to the real font. */
+/* Same order as con_fg, and the same colors as the GUI (winterm.c
+ * colorlist). 5250 blue is cyan there; pure blue (0,0,255) on black is
+ * too dark to read. Turquoise stays the darker teal so the two differ. */
 static const COLORREF con_palette[8] = {
     RGB(0, 255, 0),
     RGB(255, 255, 255),
     RGB(255, 0, 0),
-    RGB(0, 255, 255),
+    RGB(0, 128, 128),
     RGB(255, 255, 0),
     RGB(255, 0, 255),
-    RGB(0, 0, 255),
+    RGB(0, 255, 255),
     RGB(0, 0, 0)
 };
 
-#define CON_SIXEL_CELL_W 10
-#define CON_SIXEL_CELL_H 20
-
 static void con_restore(struct _Tn5250TerminalPrivate* d);
+static void con_set_palette(HANDLE out);
 static BOOL WINAPI con_ctrl(DWORD type);
 
 static int con_push_key(struct _Tn5250TerminalPrivate* d, int key) {
@@ -235,78 +252,178 @@ static int con_from_wide(UINT codepage, wchar_t w) {
     return (unsigned char)mb;
 }
 
-static void con_copy_screen(struct _Tn5250TerminalPrivate* d) {
-    Tn5250Display* display = d->display;
-    int rows, cols, y, x, n;
-    wchar_t* text;
+static void con_clipboard_set(const wchar_t* text, int n) {
     HGLOBAL mem;
     wchar_t* dst;
-    unsigned char attr = 0x20;
+    if (text == NULL || n < 0 || !OpenClipboard(NULL)) {
+        return;
+    }
+    EmptyClipboard();
+    mem = GlobalAlloc(GMEM_MOVEABLE, (size_t)(n + 1) * sizeof(wchar_t));
+    if (mem != NULL) {
+        dst = (wchar_t*)GlobalLock(mem);
+        if (dst != NULL) {
+            memcpy(dst, text, (size_t)n * sizeof(wchar_t));
+            dst[n] = L'\0';
+            GlobalUnlock(mem);
+            if (SetClipboardData(CF_UNICODETEXT, mem) == NULL) {
+                GlobalFree(mem);
+            }
+        }
+        else {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+}
 
+static void con_decode_row(struct _Tn5250TerminalPrivate* d,
+                           Tn5250Display* display, int y, wchar_t* out,
+                           int cols) {
+    unsigned char attr = 0x20;
+    int x;
+    for (x = 0; x < cols; x++) {
+        unsigned char c = tn5250_display_char_at(display, y, x);
+        wchar_t w = L' ';
+        if ((c & 0xe0) == 0x20) {
+            attr = c;
+        }
+        else if ((con_attrs[(attr - 0x20) & 31].flags & CON_NONDISPLAY) == 0) {
+            if ((c == 0x1f) || (c == 0x3f) || (c < 0x40 && c > 0x00) ||
+                c == 0xff) {
+                w = L' ';
+            }
+            else {
+                w = con_to_wide(
+                    d->codepage,
+                    tn5250_char_map_to_local(tn5250_display_char_map(display),
+                                             c));
+            }
+        }
+        out[x] = w;
+    }
+}
+
+static int con_append_span(wchar_t* text, int n, const wchar_t* row, int from,
+                           int to, int newline) {
+    int end = to;
+    int x;
+    while (end >= from && row[end] == L' ') {
+        end--;
+    }
+    for (x = from; x <= end; x++) {
+        text[n++] = row[x];
+    }
+    /* A newline after the last line would paste as Enter. */
+    if (newline) {
+        text[n++] = L'\r';
+        text[n++] = L'\n';
+    }
+    return n;
+}
+
+static void con_copy_lines(struct _Tn5250TerminalPrivate* d, int y0, int x0,
+                           int y1, int x1) {
+    Tn5250Display* display = d->display;
+    int rows, cols, y, n;
+    wchar_t* text;
+    wchar_t* row;
     if (display == NULL) {
         return;
     }
     rows = tn5250_display_height(display);
     cols = tn5250_display_width(display);
-    if (rows < 1 || cols < 1) {
+    if (rows < 1 || cols < 1 || y0 > y1 || y0 < 0 || y1 >= rows) {
         return;
     }
     text = (wchar_t*)malloc((size_t)(rows * (cols + 2) + 1) * sizeof(wchar_t));
-    if (text == NULL) {
+    row = (wchar_t*)malloc((size_t)cols * sizeof(wchar_t));
+    if (text == NULL || row == NULL) {
+        free(text);
+        free(row);
         return;
     }
+    if (x0 > x1) {
+        int tx = x0;
+        x0 = x1;
+        x1 = tx;
+    }
     n = 0;
-    for (y = 0; y < rows; y++) {
-        int end = 0;
-        for (x = 0; x < cols; x++) {
-            unsigned char c = tn5250_display_char_at(display, y, x);
-            wchar_t w = L' ';
-            if ((c & 0xe0) == 0x20) {
-                attr = c;
-            }
-            else if ((con_attrs[(attr - 0x20) & 31].flags & CON_NONDISPLAY) ==
-                     0) {
-                if ((c == 0x1f) || (c == 0x3f) || (c < 0x40 && c > 0x00) ||
-                    c == 0xff) {
-                    w = L' ';
-                }
-                else {
-                    w = con_to_wide(
-                        d->codepage,
-                        tn5250_char_map_to_local(tn5250_display_char_map(display),
-                                                 c));
-                }
-            }
-            text[n++] = w;
-            if (w != L' ') {
-                end = n;
-            }
+    for (y = y0; y <= y1; y++) {
+        int from = x0;
+        int to = x1;
+        con_decode_row(d, display, y, row, cols);
+        if (from < 0) {
+            from = 0;
         }
-        n = end;
-        text[n++] = L'\r';
-        text[n++] = L'\n';
-    }
-    text[n] = L'\0';
-
-    if (OpenClipboard(NULL)) {
-        EmptyClipboard();
-        mem = GlobalAlloc(GMEM_MOVEABLE, (size_t)(n + 1) * sizeof(wchar_t));
-        if (mem != NULL) {
-            dst = (wchar_t*)GlobalLock(mem);
-            if (dst != NULL) {
-                memcpy(dst, text, (size_t)(n + 1) * sizeof(wchar_t));
-                GlobalUnlock(mem);
-                if (SetClipboardData(CF_UNICODETEXT, mem) == NULL) {
-                    GlobalFree(mem);
-                }
-            }
-            else {
-                GlobalFree(mem);
-            }
+        if (to >= cols) {
+            to = cols - 1;
         }
-        CloseClipboard();
+        if (from <= to) {
+            n = con_append_span(text, n, row, from, to, y != y1);
+        }
     }
+    con_clipboard_set(text, n);
+    free(row);
     free(text);
+}
+
+static void con_normalize_sel(struct _Tn5250TerminalPrivate* d, int* y0,
+                              int* x0, int* y1, int* x1) {
+    *y0 = d->sel_y0;
+    *x0 = d->sel_x0;
+    *y1 = d->sel_y1;
+    *x1 = d->sel_x1;
+    if (*y0 > *y1) {
+        int ty = *y0;
+        *y0 = *y1;
+        *y1 = ty;
+    }
+    if (*x0 > *x1) {
+        int tx = *x0;
+        *x0 = *x1;
+        *x1 = tx;
+    }
+}
+
+static int con_cell_selected(struct _Tn5250TerminalPrivate* d, int x, int y) {
+    int y0, x0, y1, x1;
+    if (!d->sel_on) {
+        return 0;
+    }
+    con_normalize_sel(d, &y0, &x0, &y1, &x1);
+    return y >= y0 && y <= y1 && x >= x0 && x <= x1;
+}
+
+static WORD con_reverse_attr(WORD attr) {
+    WORD fg = (WORD)(attr & 0x0f);
+    WORD bg = (WORD)((attr >> 4) & 0x0f);
+    WORD extra = (WORD)(attr & ~0x00ff);
+    if (fg == bg) {
+        return (WORD)(extra | (0x0f << 4));
+    }
+    return (WORD)(extra | bg | (fg << 4));
+}
+
+static void con_copy_screen(struct _Tn5250TerminalPrivate* d) {
+    Tn5250Display* display = d->display;
+    int rows, cols;
+    if (display == NULL) {
+        return;
+    }
+    rows = tn5250_display_height(display);
+    cols = tn5250_display_width(display);
+    con_copy_lines(d, 0, 0, rows - 1, cols - 1);
+}
+
+static void con_copy_selection(struct _Tn5250TerminalPrivate* d) {
+    int y0, x0, y1, x1;
+    if (!d->sel_on) {
+        con_copy_screen(d);
+        return;
+    }
+    con_normalize_sel(d, &y0, &x0, &y1, &x1);
+    con_copy_lines(d, y0, x0, y1, x1);
 }
 
 static void con_paste(struct _Tn5250TerminalPrivate* d) {
@@ -411,8 +528,16 @@ static int con_translate_key(struct _Tn5250TerminalPrivate* d,
 
     if (ctrl && !alt) {
         unsigned code = k->uChar.UnicodeChar;
-        if (code == 0 && vk >= 'A' && vk <= 'Z') {
+        /* Windows Terminal reports Ctrl+Q as the letter Q, not as control
+         * code 17. The virtual key is the reliable one. */
+        if (vk >= 'A' && vk <= 'Z') {
             code = (unsigned)(vk - 'A' + 1);
+        }
+        else if (code >= 'a' && code <= 'z') {
+            code = code - 'a' + 1;
+        }
+        else if (code >= 'A' && code <= 'Z') {
+            code = code - 'A' + 1;
         }
         switch (code) {
         case 1: return K_ATTENTION;
@@ -462,8 +587,12 @@ static void con_on_key(struct _Tn5250TerminalPrivate* d,
             return;
         }
         if (key == K_COPY_TEXT) {
-            con_copy_screen(d);
+            con_copy_selection(d);
             continue;
+        }
+        if (d->sel_on && d->display != NULL && k->bKeyDown) {
+            d->sel_on = 0;
+            tn5250_display_update(d->display);
         }
         if (key == K_PASTE_TEXT) {
             con_paste(d);
@@ -475,39 +604,100 @@ static void con_on_key(struct _Tn5250TerminalPrivate* d,
     }
 }
 
+static int con_mouse_cell(struct _Tn5250TerminalPrivate* d,
+                          const MOUSE_EVENT_RECORD* m, int* out_x,
+                          int* out_y) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    Tn5250Display* display = d->display;
+    int x = m->dwMousePosition.X;
+    int y = m->dwMousePosition.Y;
+    int rows, cols;
+    if (display == NULL) {
+        return 0;
+    }
+    rows = tn5250_display_height(display);
+    cols = tn5250_display_width(display);
+    if (GetConsoleScreenBufferInfo(d->out, &info)) {
+        x -= info.srWindow.Left;
+        y -= info.srWindow.Top;
+    }
+    if (cols < 1 || rows < 1) {
+        return 0;
+    }
+    if (x < 0) {
+        x = 0;
+    }
+    if (y < 0) {
+        y = 0;
+    }
+    if (x >= cols) {
+        x = cols - 1;
+    }
+    if (y >= rows) {
+        y = rows - 1;
+    }
+    *out_x = x;
+    *out_y = y;
+    return 1;
+}
+
 static void con_on_mouse(Tn5250Terminal* This, const MOUSE_EVENT_RECORD* m) {
-    Tn5250Display* display = This->data->display;
-    int x, y;
+    struct _Tn5250TerminalPrivate* d = This->data;
+    Tn5250Display* display = d->display;
+    int left, right, moved;
+    int x = 0;
+    int y = 0;
     if (display == NULL) {
         return;
     }
-    if ((m->dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) == 0) {
+    if ((m->dwEventFlags & MOUSE_WHEELED) != 0) {
         return;
     }
-    if ((m->dwEventFlags & (MOUSE_MOVED | MOUSE_WHEELED)) != 0) {
+    left = (m->dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) != 0;
+    right = (m->dwButtonState & RIGHTMOST_BUTTON_PRESSED) != 0;
+    moved = (m->dwEventFlags & MOUSE_MOVED) != 0;
+    if (!con_mouse_cell(d, m, &x, &y)) {
         return;
     }
-    x = m->dwMousePosition.X;
-    y = m->dwMousePosition.Y;
-    if (This->data->sixel && This->data->view_cols > 0 &&
-        This->data->view_rows > 0) {
-        int gw = tn5250_display_width(display);
-        int gh = tn5250_display_height(display) + 1;
-        if (gw < 1) {
-            gw = 1;
+    if (right && !moved && !left && d->sel_on && !d->sel_drag) {
+        con_copy_selection(d);
+        return;
+    }
+    if (moved) {
+        if (d->sel_drag && left && (x != d->sel_x1 || y != d->sel_y1)) {
+            d->sel_x1 = x;
+            d->sel_y1 = y;
+            d->sel_on = (x != d->sel_x0 || y != d->sel_y0);
+            tn5250_display_update(display);
         }
-        if (gh < 1) {
-            gh = 1;
-        }
-        x = x * gw / This->data->view_cols;
-        y = y * gh / This->data->view_rows;
-    }
-    if (y < 0 || x < 0 || y >= tn5250_display_height(display) ||
-        x >= tn5250_display_width(display)) {
         return;
     }
-    tn5250_display_set_cursor(display, y, x);
-    tn5250_display_update(display);
+    if (left) {
+        d->sel_drag = 1;
+        d->sel_x0 = d->sel_x1 = x;
+        d->sel_y0 = d->sel_y1 = y;
+        if (d->sel_on) {
+            d->sel_on = 0;
+            tn5250_display_update(display);
+        }
+        return;
+    }
+    /* Button up still carries the cell under the pointer, so a drag is a
+     * selection even when the console never reported the moves. */
+    if (d->sel_drag) {
+        d->sel_drag = 0;
+        if (x != d->sel_x0 || y != d->sel_y0) {
+            d->sel_x1 = x;
+            d->sel_y1 = y;
+            d->sel_on = 1;
+            tn5250_display_update(display);
+            return;
+        }
+        if (!d->sel_on) {
+            tn5250_display_set_cursor(display, y, x);
+            tn5250_display_update(display);
+        }
+    }
 }
 
 static void con_scale_font(struct _Tn5250TerminalPrivate* d, int cols, int rows,
@@ -531,14 +721,11 @@ static void con_read_input(Tn5250Terminal* This) {
                 con_on_mouse(This, &rec[i].Event.MouseEvent);
             }
             else if (rec[i].EventType == WINDOW_BUFFER_SIZE_EVENT) {
-                if (This->data->sixel && This->data->display != NULL) {
-                    tn5250_display_update(This->data->display);
-                }
-                else if (This->data->grid_cols > 0 &&
-                         This->data->grid_rows > 0) {
-                    con_scale_font(This->data, This->data->grid_cols,
-                                   This->data->grid_rows, 0);
-                }
+                /* One event arrives per pixel of a drag. Painting here
+                 * repeats lines. The wait loop redraws once the drag stops.
+                 * Resizing the console from this thread deadlocks Windows
+                 * Terminal, so the handler only records the event. */
+                This->data->resize_pending = 1;
             }
         }
     }
@@ -673,7 +860,7 @@ static WORD con_cell_attr(int color, int flags, int ruler) {
     }
     fg = con_fg[color];
     if ((flags & CON_VERTICAL) != 0) {
-        flags |= CON_UNDERLINE;
+        fg |= COMMON_LVB_GRID_LVERTICAL;
     }
     if (ruler) {
         flags |= CON_REVERSE;
@@ -682,6 +869,8 @@ static WORD con_cell_attr(int color, int flags, int ruler) {
         bg = (WORD)((fg & 0x0f) << 4);
         fg = 0;
     }
+    /* Windows Terminal drops COMMON_LVB_UNDERSCORE. The underline pass
+     * redraws these cells with a real underline in this same color. */
     if ((flags & CON_UNDERLINE) != 0) {
         fg |= COMMON_LVB_UNDERSCORE;
     }
@@ -696,33 +885,6 @@ static void con_put_cell(CHAR_INFO* cell, wchar_t ch, WORD attr) {
 static void con_terminal_update(Tn5250Terminal* This, Tn5250Display* display);
 static void con_terminal_update_indicators(Tn5250Terminal* This,
                                            Tn5250Display* display);
-
-static int con_add(char** p, int* n, int* cap, const void* s, int len) {
-    char* grown;
-    int next;
-    if (len <= 0) {
-        return 1;
-    }
-    if (*n + len + 1 > *cap) {
-        next = (*cap > 0) ? *cap : 4096;
-        while (next < *n + len + 1) {
-            if (next > 32 * 1024 * 1024) {
-                return 0;
-            }
-            next *= 2;
-        }
-        grown = (char*)realloc(*p, (size_t)next);
-        if (grown == NULL) {
-            return 0;
-        }
-        *p = grown;
-        *cap = next;
-    }
-    memcpy(*p + *n, s, (size_t)len);
-    *n += len;
-    (*p)[*n] = '\0';
-    return 1;
-}
 
 static int con_write_raw(HANDLE out, const void* data, int len) {
     const char* p = (const char*)data;
@@ -741,27 +903,9 @@ static int con_write_raw(HANDLE out, const void* data, int len) {
     return 1;
 }
 
-static int con_add_run(char** p, int* n, int* cap, char ch, int count) {
-    char tmp[16];
-    int len;
-    if (count <= 0) {
-        return 1;
-    }
-    if (count < 4) {
-        while (count-- > 0) {
-            if (!con_add(p, n, cap, &ch, 1)) {
-                return 0;
-            }
-        }
-        return 1;
-    }
-    len = sprintf(tmp, "!%d%c", count, ch);
-    return con_add(p, n, cap, tmp, len);
-}
-
 /* Windows Terminal (and OpenConsole in front of it) does not honor
- * SetCurrentConsoleFontEx. A sixel image is the way the glyphs can grow
- * and shrink with the window. */
+ * SetCurrentConsoleFontEx. Detect it so the grid is drawn as text with
+ * the terminal's own font, not as a sixel bitmap. */
 static int con_name_is_terminal(const char* name) {
     if (name == NULL) {
         return 0;
@@ -827,29 +971,6 @@ static int con_use_sixel(void) {
     return yes;
 }
 
-static int con_nearest(DWORD pix) {
-    int b = (int)(pix & 0xff);
-    int g = (int)((pix >> 8) & 0xff);
-    int r = (int)((pix >> 16) & 0xff);
-    int i;
-    int best = CON_BLACK;
-    int best_d = 1 << 30;
-    for (i = 0; i < 8; i++) {
-        int dr = r - (int)GetRValue(con_palette[i]);
-        int dg = g - (int)GetGValue(con_palette[i]);
-        int db = b - (int)GetBValue(con_palette[i]);
-        int d = dr * dr + dg * dg + db * db;
-        if (d < best_d) {
-            best_d = d;
-            best = i;
-            if (d == 0) {
-                return i;
-            }
-        }
-    }
-    return best;
-}
-
 static int con_attr_index(WORD nibble) {
     switch (nibble & 7) {
     case 1: return CON_BLUE;
@@ -863,263 +984,197 @@ static int con_attr_index(WORD nibble) {
     }
 }
 
-/* Draw the 5250 grid into a sixel that occupies the current viewport.
- * Returns 1 when the image was written. */
-static int con_sixel_emit(struct _Tn5250TerminalPrivate* d, CHAR_INFO* cells,
-                          int cols, int rows, int cursor_x, int cursor_y) {
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    BITMAPINFO bmi;
-    LOGFONT lf;
-    HDC dc;
-    HBITMAP dib;
-    HBITMAP old_bm;
-    HFONT font;
-    HFONT old_font;
-    HPEN pens[8];
-    HPEN old_pen;
-    void* bits;
-    DWORD* px;
-    char* out;
-    char* band;
-    char tmp[64];
-    int view_cols, view_rows, pix_w, pix_h, cell_w, cell_h, ox, oy;
-    int x, y, i, n, cap, len, band_i, color, used, run, mark;
+static int con_vt_add(char** p, int* n, int* cap, const char* s, int len) {
+    char* grown;
+    int next;
+    if (len <= 0) {
+        return 1;
+    }
+    if (*n + len + 1 > *cap) {
+        next = (*cap > 0) ? *cap : 4096;
+        while (next < *n + len + 1) {
+            if (next > 1024 * 1024) {
+                return 0;
+            }
+            next *= 2;
+        }
+        grown = (char*)realloc(*p, (size_t)next);
+        if (grown == NULL) {
+            return 0;
+        }
+        *p = grown;
+        *cap = next;
+    }
+    memcpy(*p + *n, s, (size_t)len);
+    *n += len;
+    (*p)[*n] = 0;
+    return 1;
+}
+
+/* Paint changed cells as truecolor text. A full-screen sixel redrew every
+ * cell through GDI and then encoded the bitmap, on every update. */
+static int con_vt_paint(struct _Tn5250TerminalPrivate* d, CHAR_INFO* cells,
+                        int cols, int rows, int cursor_x, int cursor_y) {
+    char* out = NULL;
+    char prefix[160];
+    char run[132 * 4];
+    int n = 0;
+    int cap = 0;
+    int y;
+    int need;
+    int force;
     int ok = 0;
+    int win_cols;
+    CHAR_INFO* prev;
+    CONSOLE_SCREEN_BUFFER_INFO info;
 
-    if (!GetConsoleScreenBufferInfo(d->out, &info)) {
+    if (cols < 1 || rows < 1 || cells == NULL) {
         return 0;
     }
-    view_cols = info.srWindow.Right - info.srWindow.Left + 1;
-    view_rows = info.srWindow.Bottom - info.srWindow.Top + 1;
-    if (view_cols < 1 || view_rows < 1 || cols < 1 || rows < 1) {
-        return 0;
+    if (cursor_x < 0) {
+        cursor_x = 0;
     }
-    if (view_cols > 500) {
-        view_cols = 500;
+    if (cursor_y < 0) {
+        cursor_y = 0;
     }
-    if (view_rows > 200) {
-        view_rows = 200;
+    if (cursor_x >= cols) {
+        cursor_x = cols - 1;
     }
-    /* Windows Terminal maps a sixel onto a 10x20 cell and scales that
-     * grid to the window, so this bitmap fills the viewport exactly. */
-    pix_w = view_cols * CON_SIXEL_CELL_W;
-    pix_h = view_rows * CON_SIXEL_CELL_H;
-    cell_w = pix_w / cols;
-    cell_h = pix_h / rows;
-    if (cell_w < 1) {
-        cell_w = 1;
+    if (cursor_y >= rows) {
+        cursor_y = rows - 1;
     }
-    if (cell_h < 1) {
-        cell_h = 1;
+    win_cols = cols;
+    if (GetConsoleScreenBufferInfo(d->out, &info) && info.dwSize.X > 1) {
+        /* The last buffer column wraps onto the next line. Stop short of it. */
+        win_cols = info.dwSize.X - 1;
+        d->painted_w = info.srWindow.Right - info.srWindow.Left + 1;
+        d->painted_h = info.srWindow.Bottom - info.srWindow.Top + 1;
     }
-    ox = (pix_w - cell_w * cols) / 2;
-    oy = (pix_h - cell_h * rows) / 2;
-    if (ox < 0) {
-        ox = 0;
-    }
-    if (oy < 0) {
-        oy = 0;
+    if (win_cols < 1) {
+        win_cols = 1;
     }
 
-    memset(&bmi, 0, sizeof(bmi));
-    bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
-    bmi.bmiHeader.biWidth = pix_w;
-    /* A top-down DIB (negative height) accepts the opaque fill and then
-     * drops the glyphs. Bottom-up keeps both. Row 0 in the buffer is the
-     * bottom of the image. */
-    bmi.bmiHeader.biHeight = pix_h;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    dc = CreateCompatibleDC(NULL);
-    dib = NULL;
-    bits = NULL;
-    if (dc != NULL) {
-        dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    need = cols * rows;
+    if (d->prev_count < need) {
+        CHAR_INFO* grown =
+            (CHAR_INFO*)realloc(d->prev, (size_t)need * sizeof(CHAR_INFO));
+        if (grown == NULL) {
+            return 0;
+        }
+        d->prev = grown;
+        d->prev_count = need;
+        d->vt_force = 1;
     }
-    if (dc == NULL || dib == NULL || bits == NULL) {
-        if (dib != NULL) {
-            DeleteObject(dib);
-        }
-        if (dc != NULL) {
-            DeleteDC(dc);
-        }
+    force = d->vt_force || d->prev_cols != cols || d->prev_rows != rows;
+    prev = d->prev;
+    /* Keep wrap off and, on a full redraw, home before clearing. WriteConsoleW
+     * does not act on these sequences, so the bytes go out through
+     * WriteConsoleA below. Otherwise each refresh is appended under the last. */
+    if (!con_vt_add(&out, &n, &cap, "\033[?7l", 5)) {
+        free(out);
         return 0;
     }
-    memset(bits, 0, (size_t)pix_w * (size_t)pix_h * 4);
-    old_bm = (HBITMAP)SelectObject(dc, dib);
-    memset(&lf, 0, sizeof(lf));
-    lf.lfHeight = -cell_h;
-    lf.lfWidth = cell_w;
-    lf.lfWeight = FW_NORMAL;
-    lf.lfCharSet = DEFAULT_CHARSET;
-    lf.lfOutPrecision = OUT_TT_PRECIS;
-    lf.lfQuality = NONANTIALIASED_QUALITY;
-    lf.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
-    strcpy(lf.lfFaceName, "Courier New");
-    font = CreateFontIndirect(&lf);
-    old_font = (HFONT)SelectObject(dc, font);
-    SetTextAlign(dc, TA_TOP | TA_LEFT | TA_NOUPDATECP);
-    SetBkMode(dc, OPAQUE);
-    old_pen = NULL;
-    for (i = 0; i < 8; i++) {
-        pens[i] = CreatePen(PS_SOLID, 1, con_palette[i]);
+    if (force) {
+        if (!con_vt_add(&out, &n, &cap, "\033[H\033[2J", 7)) {
+            free(out);
+            return 0;
+        }
     }
 
     for (y = 0; y < rows; y++) {
-        for (x = 0; x < cols; x++) {
-            CHAR_INFO* cell = &cells[y * cols + x];
-            RECT rc;
-            wchar_t ch;
-            int fg = con_attr_index(cell->Attributes & 0x0f);
-            int bg = con_attr_index((cell->Attributes >> 4) & 0x0f);
-            if (x == cursor_x && y == cursor_y) {
-                int swap = fg;
-                fg = bg;
-                bg = swap;
-                if (fg == bg) {
-                    fg = (bg == CON_BLACK) ? CON_GREEN : CON_BLACK;
-                }
+        int x = 0;
+        while (x < cols && x < win_cols) {
+            int i = y * cols + x;
+            int start;
+            int count;
+            int plen;
+            WORD attr;
+            COLORREF fg;
+            COLORREF bg;
+            if (!force &&
+                prev[i].Char.UnicodeChar == cells[i].Char.UnicodeChar &&
+                prev[i].Attributes == cells[i].Attributes) {
+                x++;
+                continue;
             }
-            rc.left = ox + x * cell_w;
-            rc.top = oy + y * cell_h;
-            rc.right = rc.left + cell_w;
-            rc.bottom = rc.top + cell_h;
-            ch = cell->Char.UnicodeChar;
-            if (ch == 0) {
-                ch = L' ';
-            }
-            SetTextColor(dc, con_palette[fg]);
-            SetBkColor(dc, con_palette[bg]);
-            ExtTextOutW(dc, rc.left, rc.top, ETO_CLIPPED | ETO_OPAQUE, &rc,
-                        &ch, 1, NULL);
-            if ((cell->Attributes & COMMON_LVB_UNDERSCORE) != 0 &&
-                pens[fg] != NULL) {
-                int line_y = rc.bottom - 2;
-                if (line_y < rc.top) {
-                    line_y = rc.top;
-                }
-                if (old_pen == NULL) {
-                    old_pen = (HPEN)SelectObject(dc, pens[fg]);
-                }
-                else {
-                    SelectObject(dc, pens[fg]);
-                }
-                MoveToEx(dc, rc.left, line_y, NULL);
-                LineTo(dc, rc.right, line_y);
-            }
-        }
-    }
-    GdiFlush();
-
-    out = NULL;
-    n = 0;
-    cap = 0;
-    band = (char*)malloc((size_t)pix_w);
-    if (band != NULL &&
-        con_add(&out, &n, &cap, "\033[?25l\033[H",
-                (int)strlen("\033[?25l\033[H"))) {
-        if (d->sixel_view_cols != view_cols ||
-            d->sixel_view_rows != view_rows) {
-            con_add(&out, &n, &cap, "\033[2J\033[H",
-                    (int)strlen("\033[2J\033[H"));
-        }
-        /* Macro 0 is a 2:1 pixel aspect on Windows Terminal, so the image
-         * is twice as tall as this bitmap and the bottom of it is clipped.
-         * Macro 9 is 1:1, which keeps the grid inside the viewport. */
-        len = sprintf(tmp, "\033P9;1;q\"1;1;%d;%d", pix_w, pix_h);
-        if (con_add(&out, &n, &cap, tmp, len)) {
-            con_add(&out, &n, &cap, "#0;2;0;0;0", 10);
-            for (i = 0; i < 8; i++) {
-                len = sprintf(tmp, "#%d;2;%d;%d;%d", i + 1,
-                              (int)GetRValue(con_palette[i]) * 100 / 255,
-                              (int)GetGValue(con_palette[i]) * 100 / 255,
-                              (int)GetBValue(con_palette[i]) * 100 / 255);
-                if (!con_add(&out, &n, &cap, tmp, len)) {
+            start = x;
+            attr = cells[i].Attributes;
+            x++;
+            while (x < cols && x < win_cols && (x - start) < 132) {
+                int j = y * cols + x;
+                if (cells[j].Attributes != attr) {
                     break;
                 }
-            }
-            px = (DWORD*)bits;
-            for (band_i = 0; band_i < pix_h; band_i += 6) {
-                mark = -1;
-                for (color = 0; color < 8; color++) {
-                    used = 0;
-                    for (x = 0; x < pix_w; x++) {
-                        int bits6 = 0;
-                        int b;
-                        for (b = 0; b < 6; b++) {
-                            int yy = band_i + b;
-                            int src = pix_h - 1 - yy;
-                            if (yy < pix_h &&
-                                con_nearest(px[src * pix_w + x]) == color) {
-                                bits6 |= 1 << b;
-                            }
-                        }
-                        band[x] = (char)(bits6 + 63);
-                        if (bits6 != 0) {
-                            used = x + 1;
-                        }
-                    }
-                    if (used == 0) {
-                        continue;
-                    }
-                    if (mark >= 0) {
-                        out[mark] = '$';
-                    }
-                    len = sprintf(tmp, "#%d", color + 1);
-                    if (!con_add(&out, &n, &cap, tmp, len)) {
-                        used = 0;
-                        break;
-                    }
-                    x = 0;
-                    while (x < used) {
-                        run = 1;
-                        while (x + run < used && band[x + run] == band[x]) {
-                            run++;
-                        }
-                        if (!con_add_run(&out, &n, &cap, band[x], run)) {
-                            break;
-                        }
-                        x += run;
-                    }
-                    mark = n;
-                    if (!con_add(&out, &n, &cap, "-", 1)) {
-                        break;
-                    }
+                if (!force &&
+                    prev[j].Char.UnicodeChar == cells[j].Char.UnicodeChar &&
+                    prev[j].Attributes == cells[j].Attributes) {
+                    break;
                 }
-                if (mark < 0) {
-                    con_add(&out, &n, &cap, "-", 1);
-                }
+                x++;
             }
-            if (con_add(&out, &n, &cap, "\033\\",
-                        (int)strlen("\033\\"))) {
-                ok = con_write_raw(d->out, out, n);
+            count = x - start;
+            fg = con_palette[con_attr_index(attr & 0x0f)];
+            bg = con_palette[con_attr_index((attr >> 4) & 0x0f)];
+            plen = _snprintf(
+                prefix, sizeof(prefix),
+                "\033[%d;%dH\033[%d;38;2;%d;%d;%d;48;2;%d;%d;%dm", y + 1,
+                start + 1, (attr & COMMON_LVB_UNDERSCORE) != 0 ? 4 : 24,
+                (int)GetRValue(fg), (int)GetGValue(fg), (int)GetBValue(fg),
+                (int)GetRValue(bg), (int)GetGValue(bg), (int)GetBValue(bg));
+            if (plen < 1 || plen >= (int)sizeof(prefix) ||
+                !con_vt_add(&out, &n, &cap, prefix, plen)) {
+                free(out);
+                return 0;
+            }
+            {
+                wchar_t wide[132];
+                int k;
+                int bytes;
+                for (k = 0; k < count; k++) {
+                    wchar_t ch = cells[start + k].Char.UnicodeChar;
+                    if (ch < 32 || ch == 0x7f) {
+                        ch = L' ';
+                    }
+                    wide[k] = ch;
+                }
+                bytes = WideCharToMultiByte(CP_UTF8, 0, wide, count, run,
+                                            (int)sizeof(run), NULL, NULL);
+                if (bytes < 1 || !con_vt_add(&out, &n, &cap, run, bytes)) {
+                    free(out);
+                    return 0;
+                }
             }
         }
     }
-    if (ok) {
-        d->view_cols = view_cols;
-        d->view_rows = view_rows;
-        d->sixel_view_cols = view_cols;
-        d->sixel_view_rows = view_rows;
+
+    if (n > 0 || cursor_x != d->vt_cursor_x || cursor_y != d->vt_cursor_y) {
+        int plen = _snprintf(prefix, sizeof(prefix), "\033[%d;%dH",
+                             cursor_y + 1, cursor_x + 1);
+        if (plen < 1 || plen >= (int)sizeof(prefix) ||
+            !con_vt_add(&out, &n, &cap, prefix, plen)) {
+            free(out);
+            return 0;
+        }
     }
-    free(band);
+    if (n == 0) {
+        ok = 1;
+    }
+    else {
+        ok = con_write_raw(d->out, out, n);
+    }
     free(out);
-    if (old_pen != NULL) {
-        SelectObject(dc, old_pen);
+    if (!ok) {
+        return 0;
     }
-    for (i = 0; i < 8; i++) {
-        if (pens[i] != NULL) {
-            DeleteObject(pens[i]);
-        }
-    }
-    SelectObject(dc, old_font);
-    SelectObject(dc, old_bm);
-    DeleteObject(font);
-    DeleteObject(dib);
-    DeleteDC(dc);
-    return ok;
+    memcpy(prev, cells, (size_t)need * sizeof(CHAR_INFO));
+    d->prev_cols = cols;
+    d->prev_rows = rows;
+    d->vt_force = 0;
+    d->vt_cursor_x = cursor_x;
+    d->vt_cursor_y = cursor_y;
+    return 1;
 }
+
 
 static void con_terminal_init(Tn5250Terminal* This) {
     struct _Tn5250TerminalPrivate* d = This->data;
@@ -1155,18 +1210,68 @@ static void con_terminal_init(Tn5250Terminal* This) {
     d->grid_cols = 80;
     d->grid_rows = 25;
     d->have_out_mode = GetConsoleMode(d->out, &d->out_mode);
-    d->sixel = con_use_sixel();
-    if (d->sixel) {
-        DWORD om = d->out_mode | ENABLE_PROCESSED_OUTPUT |
-                   ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-        /* ?80h clamps a full-screen sixel to the page instead of scrolling it. */
-        const char* enter = "\033[?1049h\033[?80h\033[?25l\033[2J\033[H";
-        SetConsoleMode(d->out, om);
-        con_write_raw(d->out, enter, (int)strlen(enter));
+    /* Windows Terminal paints escape sequences unreliably: lines repeat,
+     * a resize reprints the screen, and resizing the console deadlocks.
+     * WriteConsoleOutputW puts each cell on the grid. The palette below
+     * is the same colors the GUI uses. */
+    d->wt = con_use_sixel();
+    d->vt = 0;
+    d->alt = 0;
+    d->vt_cursor_x = -1;
+    d->vt_cursor_y = -1;
+    d->out_cp = GetConsoleOutputCP();
+    con_set_palette(d->out);
+    /* The alternate screen is a grid: a resize does not reflow it into
+     * copies of the same line, and it has no scrollback above the viewport.
+     * Cell writes below do the painting. Escape sequences are only used to
+     * enter and leave that grid. */
+    if (d->have_out_mode) {
+        DWORD out_mode = d->out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        if (SetConsoleMode(d->out, out_mode)) {
+            const char* enter = "\033[?1049h\033[?7l\033[?25h";
+            if (con_write_raw(d->out, enter, (int)strlen(enter))) {
+                d->alt = 1;
+            }
+        }
     }
-    else {
+    if (!d->wt && !d->alt) {
         con_fit(d->out, 80, 25);
     }
+}
+
+static void con_set_palette(HANDLE out) {
+    CONSOLE_SCREEN_BUFFER_INFOEX info;
+    int i;
+    memset(&info, 0, sizeof(info));
+    info.cbSize = sizeof(info);
+    if (!GetConsoleScreenBufferInfoEx(out, &info)) {
+        return;
+    }
+    for (i = 0; i < 16; i++) {
+        info.ColorTable[i] = RGB(0, 0, 0);
+    }
+    /* Index is the console attribute nibble: 1 blue, 2 green, 4 red,
+     * plus 8 for intensity. Both forms of each 5250 color are set. */
+    info.ColorTable[0] = RGB(0, 0, 0);
+    info.ColorTable[8] = RGB(0, 0, 0);
+    info.ColorTable[1] = RGB(0, 255, 255);
+    info.ColorTable[9] = RGB(0, 255, 255);
+    info.ColorTable[2] = RGB(0, 255, 0);
+    info.ColorTable[10] = RGB(0, 255, 0);
+    info.ColorTable[3] = RGB(0, 128, 128);
+    info.ColorTable[11] = RGB(0, 128, 128);
+    info.ColorTable[4] = RGB(255, 0, 0);
+    info.ColorTable[12] = RGB(255, 0, 0);
+    info.ColorTable[5] = RGB(255, 0, 255);
+    info.ColorTable[13] = RGB(255, 0, 255);
+    info.ColorTable[6] = RGB(255, 255, 0);
+    info.ColorTable[14] = RGB(255, 255, 0);
+    info.ColorTable[7] = RGB(255, 255, 255);
+    info.ColorTable[15] = RGB(255, 255, 255);
+    /* Get returns an inclusive rectangle; Set treats it as exclusive. */
+    info.srWindow.Right += 1;
+    info.srWindow.Bottom += 1;
+    SetConsoleScreenBufferInfoEx(out, &info);
 }
 
 static void con_restore(struct _Tn5250TerminalPrivate* d) {
@@ -1177,9 +1282,10 @@ static void con_restore(struct _Tn5250TerminalPrivate* d) {
     if (InterlockedExchange(&d->restored, 1) != 0) {
         return;
     }
-    if (d->sixel) {
-        const char* leave = "\033[?25h\033[?1049l";
+    if (d->alt || d->vt) {
+        const char* leave = "\033[0 q\033[?7h\033[?25h\033[?1049l";
         con_write_raw(d->out, leave, (int)strlen(leave));
+        SetConsoleOutputCP(d->out_cp);
     }
     if (d->have_out_mode) {
         SetConsoleMode(d->out, d->out_mode);
@@ -1249,6 +1355,11 @@ static void con_terminal_term(Tn5250Terminal* This) {
         d->cells = NULL;
         d->cell_count = 0;
     }
+    if (d->prev != NULL) {
+        free(d->prev);
+        d->prev = NULL;
+        d->prev_count = 0;
+    }
 }
 
 static void con_terminal_destroy(Tn5250Terminal* This) {
@@ -1278,14 +1389,128 @@ static int con_terminal_flags(Tn5250Terminal* This) {
     return TN5250_TERMINAL_HAS_COLOR;
 }
 
+/* WriteConsoleOutput uses screen-buffer coordinates. The visible window is
+ * srWindow, which is not always (0,0): a tall scrollback keeps the prompt
+ * at the bottom, and a write at (0,0) lands above what the user can see. */
+static int con_viewport(HANDLE out, int* left, int* top, int* width,
+                        int* height) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(out, &info)) {
+        *left = 0;
+        *top = 0;
+        *width = 0;
+        *height = 0;
+        return 0;
+    }
+    *left = info.srWindow.Left;
+    *top = info.srWindow.Top;
+    *width = info.srWindow.Right - info.srWindow.Left + 1;
+    *height = info.srWindow.Bottom - info.srWindow.Top + 1;
+    if (*width < 0) {
+        *width = 0;
+    }
+    if (*height < 0) {
+        *height = 0;
+    }
+    return 1;
+}
+
+/* Grow the buffer so the grid fits. Do not move or shrink the window:
+ * SetConsoleWindowInfo from this process deadlocks Windows Terminal. */
+static void con_grow_buffer(HANDLE out, int left, int top, int cols, int rows) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    COORD size;
+    if (cols < 1 || rows < 1 || !GetConsoleScreenBufferInfo(out, &info)) {
+        return;
+    }
+    size = info.dwSize;
+    if (size.X < (SHORT)(left + cols)) {
+        size.X = (SHORT)(left + cols);
+    }
+    if (size.Y < (SHORT)(top + rows)) {
+        size.Y = (SHORT)(top + rows);
+    }
+    if (size.X != info.dwSize.X || size.Y != info.dwSize.Y) {
+        SetConsoleScreenBufferSize(out, size);
+    }
+}
+
+static void con_write_cells(HANDLE out, const CHAR_INFO* cells, int cols,
+                            int rows, int x, int y) {
+    COORD size;
+    COORD origin;
+    SMALL_RECT rect;
+    if (out == NULL || cells == NULL || cols < 1 || rows < 1) {
+        return;
+    }
+    size.X = (SHORT)cols;
+    size.Y = (SHORT)rows;
+    origin.X = 0;
+    origin.Y = 0;
+    rect.Left = (SHORT)x;
+    rect.Top = (SHORT)y;
+    rect.Right = (SHORT)(x + cols - 1);
+    rect.Bottom = (SHORT)(y + rows - 1);
+    WriteConsoleOutputW(out, cells, size, origin, &rect);
+}
+
+/* A nondisplay cell is black on black. The console caret is drawn in the
+ * cell color, so a password field has no visible cursor. The GUI inverts
+ * the cell, which turns that blank into a solid block. */
+static void con_mark_cursor_cell(CHAR_INFO* cells, int cols, int rows, int cx,
+                                 int cy) {
+    CHAR_INFO* cur;
+    WORD fg;
+    WORD bg;
+    if (cells == NULL || cx < 0 || cy < 0 || cx >= cols || cy >= rows) {
+        return;
+    }
+    cur = &cells[(cy * cols) + cx];
+    fg = (WORD)(cur->Attributes & 0x0f);
+    bg = (WORD)((cur->Attributes >> 4) & 0x0f);
+    if (fg != bg) {
+        return;
+    }
+    cur->Attributes = (WORD)(BACKGROUND_RED | BACKGROUND_GREEN |
+                             BACKGROUND_BLUE | BACKGROUND_INTENSITY);
+    if (cur->Char.UnicodeChar == 0) {
+        cur->Char.UnicodeChar = L' ';
+    }
+}
+
+static void con_blank_outside(HANDLE out, int left, int top, int view_w,
+                              int view_h, int used_cols, int used_rows) {
+    CHAR_INFO* row;
+    int x;
+    int y;
+    if (view_w < 1 || view_h < 1) {
+        return;
+    }
+    row = (CHAR_INFO*)malloc((size_t)view_w * sizeof(CHAR_INFO));
+    if (row == NULL) {
+        return;
+    }
+    for (x = 0; x < view_w; x++) {
+        row[x].Char.UnicodeChar = L' ';
+        row[x].Attributes = 0;
+    }
+    for (y = 0; y < view_h; y++) {
+        int from = (y < used_rows) ? used_cols : 0;
+        int n;
+        if (from >= view_w) {
+            continue;
+        }
+        n = view_w - from;
+        con_write_cells(out, row, n, 1, left + from, top + y);
+    }
+    free(row);
+}
+
 static void con_terminal_update(Tn5250Terminal* This, Tn5250Display* display) {
     struct _Tn5250TerminalPrivate* d = This->data;
     int rows, cols, y, x, need;
     unsigned char attr = 0x20;
     CHAR_INFO* cells;
-    COORD size;
-    COORD origin;
-    SMALL_RECT rect;
     const char* mapname;
 
     if (!d->active || display == NULL) {
@@ -1301,7 +1526,7 @@ static void con_terminal_update(Tn5250Terminal* This, Tn5250Display* display) {
         return;
     }
     if (d->last_width != cols || d->last_height != rows) {
-        if (!d->sixel) {
+        if (!d->wt && !d->alt) {
             con_scale_font(d, cols, rows + 1, 1);
         }
         d->last_width = cols;
@@ -1352,31 +1577,48 @@ static void con_terminal_update(Tn5250Terminal* This, Tn5250Display* display) {
                         unsigned char local = tn5250_char_map_to_local(
                             tn5250_display_char_map(display), c);
                         w = con_to_wide(d->codepage, local);
-                        if ((flags & CON_UNDERLINE) != 0 && d->underscores &&
-                            w == L' ') {
-                            w = L'_';
-                            flags &= ~CON_UNDERLINE;
-                        }
                     }
                 }
             }
+            /* A blank underlined cell is the entry-field line. Drawing it
+             * afterwards with cursor-addressing repaints the field on every
+             * key and the screen flickers. A bottom block is part of the
+             * cell, in the field color, and is painted with the rest. */
+            if ((flags & CON_NONDISPLAY) == 0 &&
+                (flags & CON_UNDERLINE) != 0 && w == L' ') {
+                w = d->underscores ? L'_' : L'\u2581';
+                flags &= ~CON_UNDERLINE;
+            }
             con_put_cell(&cells[y * cols + x], w,
                          con_cell_attr(color, flags, ruler));
+            if (con_cell_selected(d, x, y)) {
+                cells[y * cols + x].Attributes =
+                    con_reverse_attr(cells[y * cols + x].Attributes);
+            }
         }
     }
+    con_mark_cursor_cell(cells, cols, rows, tn5250_display_cursor_x(display),
+                         tn5250_display_cursor_y(display));
 
-    size.X = (SHORT)cols;
-    size.Y = (SHORT)rows;
-    origin.X = 0;
-    origin.Y = 0;
-    rect.Left = 0;
-    rect.Top = 0;
-    rect.Right = (SHORT)(cols - 1);
-    rect.Bottom = (SHORT)(rows - 1);
-    if (!d->sixel) {
-        WriteConsoleOutputW(d->out, cells, size, origin, &rect);
+    if (!d->vt) {
+        int left = 0;
+        int top = 0;
+        int view_w = 0;
+        int view_h = 0;
+        con_viewport(d->out, &left, &top, &view_w, &view_h);
+        con_grow_buffer(d->out, left, top, cols, rows + 1);
+        con_viewport(d->out, &left, &top, &view_w, &view_h);
+        con_write_cells(d->out, cells, cols, rows, left, top);
     }
     con_terminal_update_indicators(This, display);
+    if (!d->vt) {
+        int left = 0;
+        int top = 0;
+        int view_w = 0;
+        int view_h = 0;
+        con_viewport(d->out, &left, &top, &view_w, &view_h);
+        con_blank_outside(d->out, left, top, view_w, view_h, cols, rows + 1);
+    }
 }
 
 static void con_terminal_update_indicators(Tn5250Terminal* This,
@@ -1389,12 +1631,12 @@ static void con_terminal_update_indicators(Tn5250Terminal* This,
     int i;
     int n;
     CHAR_INFO* cells;
-    COORD size;
-    COORD origin;
-    SMALL_RECT rect;
     COORD cursor;
+    /* White on black, the same as the GUI status line (attribute 0x22).
+     * BACKGROUND_BLUE follows the 5250 blue attribute, which is cyan, so
+     * white text on that bar does not read. */
     WORD attr = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE |
-                FOREGROUND_INTENSITY | BACKGROUND_BLUE;
+                FOREGROUND_INTENSITY;
 
     if (!d->active || cols < 1 || row < 0) {
         return;
@@ -1449,21 +1691,39 @@ static void con_terminal_update_indicators(Tn5250Terminal* This,
     if (cursor.Y < 0) cursor.Y = 0;
     if (cursor.X >= cols) cursor.X = (SHORT)(cols - 1);
     if (cursor.Y >= row) cursor.Y = (SHORT)(row - 1);
-    if (d->sixel) {
-        con_sixel_emit(d, d->cells, cols, row + 1, cursor.X, cursor.Y);
+    if (d->vt) {
+        con_vt_paint(d, d->cells, cols, row + 1, cursor.X, cursor.Y);
         return;
     }
 
-    size.X = (SHORT)cols;
-    size.Y = 1;
-    origin.X = 0;
-    origin.Y = 0;
-    rect.Left = 0;
-    rect.Top = (SHORT)row;
-    rect.Right = (SHORT)(cols - 1);
-    rect.Bottom = (SHORT)row;
-    WriteConsoleOutputW(d->out, cells, size, origin, &rect);
-    SetConsoleCursorPosition(d->out, cursor);
+    {
+        int left = 0;
+        int top = 0;
+        int view_w = 0;
+        int view_h = 0;
+        CONSOLE_SCREEN_BUFFER_INFO info;
+        con_viewport(d->out, &left, &top, &view_w, &view_h);
+        con_write_cells(d->out, cells, cols, 1, left, top + row);
+        cursor.X = (SHORT)(left + cursor.X);
+        cursor.Y = (SHORT)(top + cursor.Y);
+        /* Keep the viewport where the grid was written. Moving the caret
+         * below the window scrolls the menu off the top. */
+        if (GetConsoleScreenBufferInfo(d->out, &info)) {
+            if (cursor.X < info.srWindow.Left) {
+                cursor.X = info.srWindow.Left;
+            }
+            if (cursor.X > info.srWindow.Right) {
+                cursor.X = info.srWindow.Right;
+            }
+            if (cursor.Y < info.srWindow.Top) {
+                cursor.Y = info.srWindow.Top;
+            }
+            if (cursor.Y > info.srWindow.Bottom) {
+                cursor.Y = info.srWindow.Bottom;
+            }
+        }
+        SetConsoleCursorPosition(d->out, cursor);
+    }
 }
 
 /* Bytes already queued when WSAEventSelect is called never signal FD_READ.
@@ -1527,7 +1787,16 @@ static int con_terminal_waitevent(Tn5250Terminal* This) {
         if (d->sock_ev != NULL && d->sock_ev_fd == (SOCKET)This->conn_fd) {
             wait[nwait++] = (HANDLE)d->sock_ev;
         }
-        wr = WaitForMultipleObjects(nwait, wait, FALSE, INFINITE);
+        wr = WaitForMultipleObjects(
+            nwait, wait, FALSE, d->resize_pending ? 80 : INFINITE);
+        if (wr == WAIT_TIMEOUT) {
+            if (d->resize_pending && d->display != NULL) {
+                d->resize_pending = 0;
+                d->vt_force = 1;
+                tn5250_display_update(d->display);
+            }
+            continue;
+        }
         if (wr == WAIT_FAILED) {
             return TN5250_TERMINAL_EVENT_QUIT;
         }

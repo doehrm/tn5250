@@ -1054,8 +1054,10 @@ static void tn5250_session_handle_cc2(Tn5250Session* This, unsigned char CC2) {
         tn5250_display_beep(This->display);
     }
     if ((CC2 & TN5250_SESSION_CTL_UNLOCK) != 0) {
+        /* SA21-9247-06 2-40: this bit is what opens the keyboard. */
         tn5250_display_indicator_clear(This->display,
-                                       TN5250_DISPLAY_IND_X_SYSTEM);
+                                       TN5250_DISPLAY_IND_X_SYSTEM |
+                                           TN5250_DISPLAY_IND_X_CLOCK);
         if (This->display->keystate == TN5250_KEYSTATE_LOCKED) {
             This->display->keystate = TN5250_KEYSTATE_UNLOCKED;
         }
@@ -2338,18 +2340,10 @@ static void tn5250_session_read_cmd(Tn5250Session* This, int readop) {
 
     TN5250_LOG(
         ("tn5250_session_read_cmd: CC1 = 0x%02X; CC2 = 0x%02X\n", CC1, CC2));
-    tn5250_display_indicator_clear(This->display,
-                                   TN5250_DISPLAY_IND_X_SYSTEM |
-                                       TN5250_DISPLAY_IND_X_CLOCK);
-
-    /* The read command only uninhibits the keyboard if we were in a
-       "normal locked" keystate.  (In other words, we weren't inhibited
-       by an error, but by a normal condition) */
-    if (This->display->keystate == TN5250_KEYSTATE_LOCKED) {
-        tn5250_display_uninhibit(This->display);
-        This->display->keystate = TN5250_KEYSTATE_UNLOCKED;
-    }
-
+    /* Do not drop X SYSTEM here. A Read arms the keyboard for the next
+     * aid key; it does not open it. Unlocking on every Read cleared the
+     * indicator while a sign-on or status screen was still working.
+     * CC1/CC2 above already applied the lock or unlock. */
     This->read_opcode = readop;
     return;
 }
